@@ -23,6 +23,7 @@ import asyncio
 import datetime
 import functools
 import heapq
+import html as _html
 import inspect
 import json
 import logging
@@ -4775,9 +4776,21 @@ async def _fetch_featured(cc: str) -> dict:
 
 
 def _featured_rows(items: list, limit: int) -> list:
-    """Normalize featuredcategories items into compact rows."""
+    """Normalize featuredcategories items into compact rows.
+
+    Steam repeats an app when several of its packages are featured, so keep only
+    the first row per appid, and apply `limit` to the unique rows.
+    """
     rows = []
-    for it in items[:limit]:
+    seen = set()
+    for it in items:
+        if len(rows) >= limit:
+            break
+        appid = it.get("id")
+        if appid is not None:
+            if appid in seen:
+                continue
+            seen.add(appid)
         rows.append(
             {
                 "appid": it.get("id"),
@@ -4789,6 +4802,60 @@ def _featured_rows(items: list, limit: int) -> list:
             }
         )
     return rows
+
+
+_TOP_SELLERS_PAGE = 50  # StoreHighlightsInput.limit's maximum
+
+
+async def _top_seller_items(cc: str, limit: int) -> list:
+    """Steam's Global Top Sellers ranking, as featuredcategories-shaped items.
+
+    featuredcategories' own `top_sellers` is a ~10-item promotional list full of
+    repeats, not the ranking, so read the storefront search the Top Sellers page
+    uses. Prices come from one batched appdetails call: it gives the currency
+    code and raw amounts, where the search HTML only has localized text. Free and
+    unpriced apps (e.g. hardware not sold in `cc`) have no price_overview.
+    """
+    html = await _raw_get(
+        SEARCH_URL,
+        {"query": "", "start": 0, "count": _TOP_SELLERS_PAGE,
+         "filter": "globaltopsellers", "os": "win,mac,linux",
+         "cc": cc, "l": "english", "infinite": 1},
+        cache_ttl=CACHE_TTL_FEATURED,
+    )
+    html = (html.get("results_html") or "") if isinstance(html, dict) else ""
+    names: dict[int, str] = {}  # insertion order is the ranking
+    for row in html.split("<a ")[1:]:
+        m = re.search(r'data-ds-appid="(\d+)', row)
+        title = re.search(r'class="title">([^<]*)<', row)
+        if m and title:
+            names.setdefault(int(m.group(1)), _html.unescape(title.group(1)).strip())
+    ids = list(names)[:limit]
+    if not ids:
+        return []
+    prices = await _store_get(
+        "appdetails",
+        {"appids": ",".join(map(str, ids)), "cc": cc, "l": "english",
+         "filters": "price_overview"},
+        cache_ttl=CACHE_TTL_FEATURED,
+    )
+    if not isinstance(prices, dict):
+        # Steam answers `null` when throttling. Without prices every game would
+        # read as free, so fail instead.
+        raise SteamApiError("Steam returned no price data; try again shortly.")
+    items = []
+    for a in ids:
+        # `data` is an empty list, not an object, when there is no price.
+        data = (prices.get(str(a)) or {}).get("data") or {}
+        price = data.get("price_overview") or {}
+        items.append({
+            "id": a, "name": names[a],
+            "original_price": price.get("initial"),
+            "final_price": price.get("final"),
+            "discount_percent": price.get("discount_percent") or 0,
+            "currency": price.get("currency"),
+        })
+    return items
 
 
 async def _app_price(appid: int, cc: str) -> dict:
@@ -4963,7 +5030,8 @@ async def steam_get_store_highlights(params: StoreHighlightsInput) -> str:
 
     Answers "what's popular on Steam right now", "what new games just came out",
     and "what's coming soon". Also supports 'specials' (same data as
-    steam_get_featured_specials). No API key required.
+    steam_get_featured_specials). 'top_sellers' is Steam's Global Top Sellers
+    ranking, in rank order. No API key required.
 
     Args:
         params (StoreHighlightsInput): section ('top_sellers' | 'new_releases' |
@@ -4974,9 +5042,12 @@ async def steam_get_store_highlights(params: StoreHighlightsInput) -> str:
         discount_pct.
     """
     try:
-        data = await _fetch_featured(params.country_code)
-        node = data.get(params.section, {})
-        items = node.get("items", []) if isinstance(node, dict) else []
+        if params.section == "top_sellers":
+            items = await _top_seller_items(params.country_code, params.limit)
+        else:
+            data = await _fetch_featured(params.country_code)
+            node = data.get(params.section, {})
+            items = node.get("items", []) if isinstance(node, dict) else []
         rows = _featured_rows(items, params.limit)
         if params.response_format == ResponseFormat.JSON:
             return _dump(
@@ -5524,7 +5595,6 @@ def _strip_html(s, limit: int = 600):
     # realistic `limit` of text, while bounding worst-case work to a constant.
     if len(s) > _STRIP_HTML_MAX:
         s = s[:_STRIP_HTML_MAX]
-    import html as _html
     s = re.sub(r"<\s*br\s*/?>", " ", s)
     s = re.sub(r"<[^>]+>", " ", s)
     s = _html.unescape(s)

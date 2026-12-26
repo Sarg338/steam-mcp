@@ -4,6 +4,10 @@ A concise, one-line-per-change history. Versions follow
 [Semantic Versioning](https://semver.org/). Releases:
 <https://github.com/Sarg338/steam-mcp/releases>
 
+## [Unreleased]
+- **Fixed: `top_sellers` in `steam_get_store_highlights` is now Steam's real Global Top Sellers ranking.**
+- **Fixed: store highlights and featured specials could list the same game more than once.**
+
 ## [1.19.0]
 - **New tool: `steam_analyze_game`.**
 - **New `STEAM_MCP_TOOLS` setting loads a smaller tool set.**
