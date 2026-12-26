@@ -62,7 +62,7 @@ except ImportError:  # pragma: no cover - depends on installed SDK major
 # Server + constants
 # ---------------------------------------------------------------------------
 
-__version__ = "1.19.0"
+__version__ = "1.19.1"
 
 # Cache freshness hints (SEP-2549, spec revision 2026-07-28) — v2 SDK only. Our
 # tool/prompt/template listings are static for the life of the process (~45 KB of
