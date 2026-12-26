@@ -86,6 +86,70 @@ def test_featured_rows():
                        "final_price": 9.99, "discount_pct": 50, "currency": None}
 
 
+def test_featured_rows_drop_repeats_before_the_limit():
+    # Steam repeats an app once per featured package (issue #24).
+    items = [{"id": i, "name": f"G{i}"} for i in (1, 1, 2, 2, 2, 3)]
+    assert [r["appid"] for r in S._featured_rows(items, 5)] == [1, 2, 3]
+    assert [r["appid"] for r in S._featured_rows(items, 2)] == [1, 2]
+
+
+def _top_seller_row(appid, name):
+    # data-price-final is set even on free games, so it must not be trusted.
+    return (f'<a href="https://store.steampowered.com/app/{appid}/x/" '
+            f'data-ds-appid="{appid}" class="search_result_row">'
+            f'<span class="title">{name}</span>'
+            f'<div data-price-final="1499"></div></a>')
+
+
+def _fake_top_sellers(monkeypatch, rows, prices):
+    calls = {}
+
+    async def fake_raw(url, params, cache_ttl=0):
+        calls["search"] = (url, params)
+        return {"total_count": len(rows),
+                "results_html": "".join(_top_seller_row(*r) for r in rows)}
+
+    async def fake_store(path, params, cache_ttl=0):
+        assert path == "appdetails"  # never the featuredcategories feed
+        calls["prices"] = params
+        return prices
+
+    monkeypatch.setattr(S, "_raw_get", fake_raw)
+    monkeypatch.setattr(S, "_store_get", fake_store)
+    return calls
+
+
+def test_top_sellers_is_the_global_ranking(monkeypatch):
+    calls = _fake_top_sellers(
+        monkeypatch,
+        [(730, "Counter-Strike 2"), (20, "Tom &amp; Co"), (20, "Tom &amp; Co"),
+         (30, "Third")],
+        {"730": {"success": True, "data": []},  # free: an empty list, not {}
+         "20": {"success": True, "data": {"price_overview": {
+             "currency": "EUR", "initial": 6999, "final": 2799,
+             "discount_percent": 60}}}})
+    d = json.loads(run(S.steam_get_store_highlights(S.StoreHighlightsInput(
+        section="top_sellers", limit=2, country_code="de", response_format="json"))))
+    assert d == {"section": "top_sellers", "country": "de", "count": 2, "items": [
+        {"appid": 730, "name": "Counter-Strike 2", "original_price": 0,
+         "final_price": 0, "discount_pct": 0, "currency": None},
+        {"appid": 20, "name": "Tom & Co", "original_price": 69.99,
+         "final_price": 27.99, "discount_pct": 60, "currency": "EUR"}]}
+    url, params = calls["search"]
+    assert url == S.SEARCH_URL
+    assert params["filter"] == "globaltopsellers" and params["cc"] == "de"
+    assert calls["prices"]["appids"] == "730,20"
+    out = run(S.steam_get_store_highlights(S.StoreHighlightsInput(country_code="de")))
+    assert "Counter-Strike 2** (appid 730): Free / TBA" in out
+    assert "€27.99 (was €69.99, -60%)" in out
+
+
+def test_top_sellers_without_prices_is_an_error_not_free(monkeypatch):
+    _fake_top_sellers(monkeypatch, [(1, "Paid")], None)  # throttled: JSON null
+    out = run(S.steam_get_store_highlights(S.StoreHighlightsInput()))
+    assert out.startswith("Error:") and "Free" not in out
+
+
 def test_cache_key_excludes_api_key():
     k = S._cache_key("u", {"key": "SECRET", "appid": 7, "cc": "us"})
     assert "SECRET" not in k
@@ -3543,6 +3607,10 @@ def test_empty_results_are_valid_json(monkeypatch):
     async def no_types(appids):
         return {}
 
+    async def empty_search(url, params, cache_ttl=0):
+        return {"total_count": 0, "results_html": ""}
+
+    monkeypatch.setattr(S, "_raw_get", empty_search)
     monkeypatch.setattr(S, "_store_get", empty_store)
     monkeypatch.setattr(S, "_steam_get", no_news)
     monkeypatch.setattr(S, "_items_types", no_types)
